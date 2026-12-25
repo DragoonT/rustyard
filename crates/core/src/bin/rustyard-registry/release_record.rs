@@ -4,14 +4,17 @@ use super::review::{File, files, with_hashes};
 use super::source_commit::short;
 use rustyard_core::github;
 use rustyard_core::manifest::Manifest;
+use rustyard_core::net::hex;
 use rustyard_core::policy::Policy;
 use rustyard_core::virustotal;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::Path;
 
 const START: &str = "<!-- rustyard-review-release: ";
 const END: &str = " -->";
+const RECHECKED: &str = "<!-- rustyard-review-rechecked:";
 const RECHECK: &str = "Add the `recheck` label to check what it offers now.";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -33,6 +36,24 @@ impl Record {
             files,
         }
     }
+
+    fn release_key(&self) -> String {
+        let release = format!("{}\n{:?}", self.app, self.tag);
+        hex(&Sha256::digest(release))[..12].to_string()
+    }
+}
+
+fn next_recheck(comment: &str, changed: &[Record]) -> Option<String> {
+    let mut keys: BTreeSet<String> = comment
+        .lines()
+        .filter_map(|l| l.strip_prefix(RECHECKED)?.strip_suffix(END))
+        .flat_map(str::split_whitespace)
+        .map(str::to_string)
+        .collect();
+    let before = keys.len();
+    keys.extend(changed.iter().map(Record::release_key));
+    let all: Vec<String> = keys.into_iter().collect();
+    (all.len() > before).then(|| format!("{RECHECKED} {}{END}", all.join(" ")))
 }
 
 pub(super) fn marker(apps: &[AppReview]) -> String {
@@ -116,9 +137,8 @@ fn difference(checked: &[Record], now: &Record) -> Option<String> {
     }
 }
 
-fn checked_releases(comment: &Path) -> Result<Vec<Record>, Vec<String>> {
-    let text = std::fs::read_to_string(comment).map_err(|e| vec![format!("{}: {e}", comment.display())])?;
-    read(&text).map_err(|e| vec![e])
+fn read_comment(path: &Path) -> Result<String, Vec<String>> {
+    std::fs::read_to_string(path).map_err(|e| vec![format!("{}: {e}", path.display())])
 }
 
 fn read_policy(dir: &Path) -> Result<Policy, Vec<String>> {
@@ -129,7 +149,7 @@ fn read_policy(dir: &Path) -> Result<Policy, Vec<String>> {
 }
 
 pub(super) fn same_release(dir: &Path, comment: &Path, manifests: &[&str]) -> Result<(), Vec<String>> {
-    let checked = checked_releases(comment)?;
+    let checked = read(&read_comment(comment)?).map_err(|e| vec![e])?;
     let policy = read_policy(dir)?;
     if manifests.is_empty() {
         return Err(vec!["No manifest to compare.".into()]);
@@ -149,36 +169,40 @@ pub(super) fn same_release(dir: &Path, comment: &Path, manifests: &[&str]) -> Re
 }
 
 pub(super) fn outdated(dir: &Path, comment: &Path, manifests: &[&str]) -> Result<(), Vec<String>> {
-    let checked = checked_releases(comment)?;
+    let comment = read_comment(comment)?;
+    let checked = read(&comment).map_err(|e| vec![e])?;
     let policy = read_policy(dir)?;
-    println!(
-        "outdated={}",
-        any_changed(&checked, manifests, &mut |path| current(path, &policy))?
-    );
+    let changed = changed(&checked, manifests, &mut |path| current(path, &policy))?;
+    println!("outdated={}", !changed.is_empty());
+    println!("recheck={}", next_recheck(&comment, &changed).unwrap_or_default());
     Ok(())
 }
 
-fn any_changed(
+fn changed(
     checked: &[Record],
     manifests: &[&str],
     current: &mut dyn FnMut(&Path) -> Result<Record, String>,
-) -> Result<bool, Vec<String>> {
+) -> Result<Vec<Record>, Vec<String>> {
+    let mut changed = Vec::new();
     let mut unread = Vec::new();
     for path in manifests.iter().map(Path::new) {
         let id = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
         let Some(was) = checked.iter().find(|r| r.app == id) else {
             continue;
         };
-        match current(path).map(|now| since(was, &now)) {
-            Ok(Since::Same) => {}
-            Ok(Since::Changed(why)) => {
+        match current(path).map(|now| (since(was, &now), now)) {
+            Ok((Since::Same, _)) => {}
+            Ok((Since::Changed(why), now)) => {
                 eprintln!("{}: {why}", plain(id));
-                return Ok(true);
+                changed.push(now);
             }
-            Ok(Since::Unknown(why)) | Err(why) => unread.push(format!("{}: {}", plain(id), plain(&why))),
+            Ok((Since::Unknown(why), _)) | Err(why) => unread.push(format!("{}: {}", plain(id), plain(&why))),
         }
     }
-    if unread.is_empty() { Ok(false) } else { Err(unread) }
+    if changed.is_empty() && !unread.is_empty() {
+        return Err(unread);
+    }
+    Ok(changed)
 }
 
 fn current(path: &Path, policy: &Policy) -> Result<Record, String> {
@@ -281,7 +305,7 @@ mod tests {
         let files = [("a.zip", Some("11")), ("b.zip", None)];
         let checked = [now("v1", Some("c1"), &files)];
         let run = |answer: Result<Record, String>, manifest: &str| {
-            any_changed(&checked, &[manifest], &mut |_| answer.clone())
+            changed(&checked, &[manifest], &mut |_| answer.clone()).map(|c| !c.is_empty())
         };
         let changed_beside_unknown = now("v1", Some("c1"), &[("a.zip", Some("33")), ("b.zip", None)]);
         assert_eq!(run(Ok(now("v2", Some("c2"), &files)), "x/tool.toml"), Ok(true));
@@ -295,8 +319,116 @@ mod tests {
             assert!(run(unread, "x/tool.toml").is_err());
         }
         let known = [now("v1", Some("c1"), &files[..1])];
-        let same = any_changed(&known, &["tool.toml"], &mut |_| Ok(known[0].clone()));
-        assert_eq!(same, Ok(false));
+        let same = changed(&known, &["tool.toml"], &mut |_| Ok(known[0].clone()));
+        assert_eq!(same, Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_new_version_is_checked_again() {
+        let old = [("a.zip", Some("11"))];
+        let new = [("a.zip", Some("22"))];
+        let next = |comment: &str, latest: &Record| {
+            let checked = read(comment).unwrap();
+            let changed = changed(&checked, &["x/tool.toml"], &mut |_| Ok(latest.clone())).unwrap();
+            next_recheck(comment, &changed)
+        };
+        let verdict_on = |tag, commit, files| {
+            format!(
+                "<!-- rustyard-review -->\n{}",
+                marker(&[reviewed(tag, Some(commit), files)])
+            )
+        };
+        let (v1, v2) = (now("v1", Some("c1"), &old), now("v2", Some("c2"), &new));
+
+        let failed = verdict_on("v1", "c1", &old);
+        assert_eq!(next(&failed, &v1), None);
+        let first = next(&failed, &v2).expect("a new version starts a check");
+        assert!(first.starts_with(RECHECKED) && first.ends_with(END), "{first}");
+        assert_eq!(
+            next(&format!("{failed}{first}\n"), &v2),
+            None,
+            "the check did not finish"
+        );
+
+        let after = format!("{}{first}\n", verdict_on("v2", "c2", &new));
+        assert_eq!(next(&after, &v2), None);
+        assert_eq!(
+            next(&after, &now("v2", Some("c3"), &old)),
+            None,
+            "the same tag was moved"
+        );
+        let second = next(&after, &now("v3", Some("c3"), &new)).expect("so does the next version");
+        assert!(second.len() > first.len(), "{first} {second}");
+
+        let swapped = next(&failed, &now("v1", Some("c1"), &new)).expect("replaced files count once");
+        assert_eq!(next(&format!("{failed}{swapped}\n"), &now("v1", Some("c1"), &[])), None);
+    }
+
+    const RECHECK_WORKFLOW: &str = include_str!("../../../../../.github/workflows/review-recheck.yml");
+    const REVIEW_WORKFLOW: &str = include_str!("../../../../../.github/workflows/review.yml");
+
+    fn position(text: &str, part: &str) -> usize {
+        text.find(part).unwrap_or_else(|| panic!("no {part}"))
+    }
+
+    fn branch<'a>(text: &'a str, condition: &str) -> &'a str {
+        let from = position(text, condition);
+        let length = position(&text[from..], "\n            fi\n");
+        &text[from..from + length]
+    }
+
+    #[test]
+    fn the_recheck_workflow_asks_for_failed_and_undecided_pull_requests_too() {
+        for part in [
+            "rustyard-registry outdated registry",
+            &format!("^{START}"),
+            "^<!-- rustyard-review-input: [0-9a-f]+ (pass|human|fail) -->$",
+        ] {
+            assert!(RECHECK_WORKFLOW.contains(part), "{part}");
+        }
+        for file in [RECHECK_WORKFLOW, REVIEW_WORKFLOW] {
+            assert!(file.contains(&format!("^{RECHECKED}")));
+        }
+    }
+
+    #[test]
+    fn a_newer_release_starts_no_check_while_on_hold_or_when_it_already_started_one() {
+        let (_, newer) = RECHECK_WORKFLOW
+            .split_once("name: Check again when a newer release is out")
+            .unwrap();
+        let start = position(newer, "gh run rerun");
+        let live = position(newer, "now=$(gh pr view");
+        assert!(newer[live..].contains(r#"(.isDraft or any(.labels[]; .name == "hold"))"#));
+        for condition in [
+            r#"if [ "$held" = true ]; then"#,
+            r#"if [ -z "$recheck" ]; then"#,
+            r#"if ! remember "$pr" "$recheck"; then"#,
+        ] {
+            let at = position(newer, condition);
+            assert!(live < at && at < start, "{condition}");
+            assert!(branch(newer, condition).ends_with("continue"), "{condition}");
+        }
+        let first = &RECHECK_WORKFLOW[..RECHECK_WORKFLOW.len() - newer.len()];
+        assert!(branch(first, r#"if [ "$state" != success ]; then"#).contains(r#"[ "$held" = false ] || continue"#));
+    }
+
+    #[test]
+    fn a_submitted_file_name_is_never_taken_for_the_list_of_releases() {
+        let only_our_line = format!(r"^recheck=\({RECHECKED} [0-9a-f ]*{END}\)$");
+        assert!(RECHECK_WORKFLOW.contains(&only_our_line), "{only_our_line}");
+        let line = next_recheck("", &[now("v1", None, &[]), now("v2", None, &[])]).unwrap();
+        let keys = line.strip_prefix(RECHECKED).and_then(|l| l.strip_suffix(END)).unwrap();
+        assert!(
+            keys.chars().all(|c| c == ' ' || matches!(c, '0'..='9' | 'a'..='f')),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_source_review_and_the_merge_read_hold_and_draft_as_they_are_now() {
+        for replayed in ["github.event.pull_request.draft", "'hold'"] {
+            assert!(!REVIEW_WORKFLOW.contains(replayed), "{replayed}");
+        }
     }
 
     #[test]
